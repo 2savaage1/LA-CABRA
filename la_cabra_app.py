@@ -8,18 +8,24 @@ st.set_page_config(
     layout="wide",
 )
 
-ESPN_SPORT_PATHS = {
-    "CBB": "basketball/mens-college-basketball",
-    "NFL": "football/nfl",
-    "CFB": "football/college-football",
+ESPN_TEAM_URLS = {
+    "CBB": "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams?groups=50&limit=500",
+    "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams?limit=100",
+    "CFB": "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams?groups=80&limit=500",
+}
+
+ESPN_STATS_BASE = {
+    "CBB": "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams",
+    "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams",
+    "CFB": "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams",
 }
 
 
 # ---------------------------------------------------------------------------
-# Live Data Loaders (Lightweight & Cached)
+# Live Data Loaders (Auto-loaded & Cached)
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_nba_team_stats(season: str = "2025-26"):
+def fetch_nba_team_stats(season: str = "2026-27"):
     """Fetch NBA team PPG, Opp PPG, and Pace via nba_api."""
     try:
         from nba_api.stats.endpoints import leaguedashteamstats
@@ -66,8 +72,7 @@ def fetch_nba_team_stats(season: str = "2025-26"):
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_espn_teams(league: str):
     """Fetch team names and IDs from ESPN public API for CBB, NFL, or CFB."""
-    sport_path = ESPN_SPORT_PATHS[league]
-    url = f"https://site.api.espn.com/apis/site/v2/sports/{sport_path}/teams?limit=400"
+    url = ESPN_TEAM_URLS[league]
     try:
         resp = requests.get(url, timeout=12)
         resp.raise_for_status()
@@ -88,8 +93,7 @@ def fetch_espn_teams(league: str):
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_espn_team_stats(league: str, team_id: str):
     """Fetch available per-game stats for a specific ESPN team ID."""
-    sport_path = ESPN_SPORT_PATHS[league]
-    url = f"https://site.api.espn.com/apis/site/v2/sports/{sport_path}/teams/{team_id}/statistics"
+    url = f"{ESPN_STATS_BASE[league]}/{team_id}/statistics"
     try:
         resp = requests.get(url, timeout=12)
         resp.raise_for_status()
@@ -105,6 +109,13 @@ def fetch_espn_team_stats(league: str, team_id: str):
         return stats_map, None
     except Exception as exc:
         return {}, str(exc)
+
+
+def pick_stat(stats_map: dict, keys: list, default: float) -> float:
+    for k in keys:
+        if k in stats_map:
+            return float(stats_map[k])
+    return default
 
 
 # ---------------------------------------------------------------------------
@@ -349,67 +360,59 @@ if league in ("NBA", "CBB"):
 
     if league == "NBA":
         with st.sidebar:
-            st.header("NBA Live Stats")
-            season_str = st.text_input("NBA Season", value="2025-26")
-            if st.button("Load / Refresh NBA Stats", use_container_width=True):
-                nba_df, err = fetch_nba_team_stats(season_str)
-                if nba_df is not None:
-                    st.session_state.nba_df = nba_df
-                else:
-                    st.warning(f"NBA fetch error: {err}. Enter stats manually.")
-        df_live = st.session_state.get("nba_df")
+            st.header("NBA Settings")
+            season_str = st.text_input("NBA Season", value="2026-27")
+            if st.button("Refresh NBA Stats", use_container_width=True):
+                fetch_nba_team_stats.clear()
+        df_live, err = fetch_nba_team_stats(season_str)
+        if err:
+            st.warning(f"Could not fetch live NBA stats ({err}). You can enter stats manually below.")
     else:
-        with st.sidebar:
-            st.header("CBB Live Team List")
-            if st.button("Load CBB Teams (ESPN)", use_container_width=True):
-                teams, err = fetch_espn_teams("CBB")
-                if teams:
-                    st.session_state.cbb_teams = teams
-                else:
-                    st.warning(f"CBB fetch error: {err}")
-        espn_teams = st.session_state.get("cbb_teams", {})
+        espn_teams, err = fetch_espn_teams("CBB")
+        if err:
+            st.warning(f"Could not load CBB team list ({err}). You can enter teams manually below.")
 
     col1, col2 = st.columns(2)
     with col1:
         st.subheader("Team A")
         if league == "NBA" and df_live is not None:
-            team_a_name = st.selectbox("Select Team A", df_live["Team"].tolist(), index=0)
+            team_a_name = st.selectbox("Select Team A", df_live["Team"].tolist(), index=0, key="nba_a")
             row_a = df_live[df_live["Team"] == team_a_name].iloc[0]
             def_a_ppg, def_a_opp, def_a_pace = float(row_a["PPG"]), float(row_a["Opp_PPG"]), float(row_a["Pace"])
         elif league == "CBB" and espn_teams:
-            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0)
+            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0, key="cbb_a")
             stats_a, _ = fetch_espn_team_stats("CBB", espn_teams[team_a_name])
-            def_a_ppg = stats_a.get("avgPoints", 76.0)
-            def_a_opp = 71.0
+            def_a_ppg = pick_stat(stats_a, ["avgPoints", "pointsPerGame"], 76.0)
+            def_a_opp = pick_stat(stats_a, ["avgPointsAllowed", "oppPointsPerGame"], 70.5)
             def_a_pace = 68.5
         else:
             team_a_name = st.text_input("Team A Name", value="Team A")
             def_a_ppg, def_a_opp, def_a_pace = (115.0, 112.0, 99.5) if league == "NBA" else (76.0, 70.5, 68.5)
 
-        a_ppg = st.number_input("Team A PPG", value=float(def_a_ppg), step=0.1, format="%.2f")
-        a_opp = st.number_input("Team A Opp PPG", value=float(def_a_opp), step=0.1, format="%.2f")
-        a_pace = st.number_input("Team A Pace", value=float(def_a_pace), step=0.1, format="%.2f")
+        a_ppg = st.number_input("Team A PPG", value=float(def_a_ppg), step=0.1, format="%.2f", key=f"{league}_a_ppg_{team_a_name}")
+        a_opp = st.number_input("Team A Opp PPG", value=float(def_a_opp), step=0.1, format="%.2f", key=f"{league}_a_opp_{team_a_name}")
+        a_pace = st.number_input("Team A Pace", value=float(def_a_pace), step=0.1, format="%.2f", key=f"{league}_a_pace_{team_a_name}")
         a_star_out = st.number_input("Team A Star/Starter Out Adj (PPG)", value=0.0, step=0.5, format="%.1f")
 
     with col2:
         st.subheader("Team B")
         if league == "NBA" and df_live is not None:
-            team_b_name = st.selectbox("Select Team B", df_live["Team"].tolist(), index=1)
+            team_b_name = st.selectbox("Select Team B", df_live["Team"].tolist(), index=1, key="nba_b")
             row_b = df_live[df_live["Team"] == team_b_name].iloc[0]
             def_b_ppg, def_b_opp, def_b_pace = float(row_b["PPG"]), float(row_b["Opp_PPG"]), float(row_b["Pace"])
         elif league == "CBB" and espn_teams:
-            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1)
+            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1, key="cbb_b")
             stats_b, _ = fetch_espn_team_stats("CBB", espn_teams[team_b_name])
-            def_b_ppg = stats_b.get("avgPoints", 73.5)
-            def_b_opp = 72.0
+            def_b_ppg = pick_stat(stats_b, ["avgPoints", "pointsPerGame"], 73.5)
+            def_b_opp = pick_stat(stats_b, ["avgPointsAllowed", "oppPointsPerGame"], 72.0)
             def_b_pace = 67.8
         else:
             team_b_name = st.text_input("Team B Name", value="Team B")
             def_b_ppg, def_b_opp, def_b_pace = (112.5, 114.0, 98.2) if league == "NBA" else (73.5, 72.0, 67.8)
 
-        b_ppg = st.number_input("Team B PPG", value=float(def_b_ppg), step=0.1, format="%.2f")
-        b_opp = st.number_input("Team B Opp PPG", value=float(def_b_opp), step=0.1, format="%.2f")
-        b_pace = st.number_input("Team B Pace", value=float(def_b_pace), step=0.1, format="%.2f")
+        b_ppg = st.number_input("Team B PPG", value=float(def_b_ppg), step=0.1, format="%.2f", key=f"{league}_b_ppg_{team_b_name}")
+        b_opp = st.number_input("Team B Opp PPG", value=float(def_b_opp), step=0.1, format="%.2f", key=f"{league}_b_opp_{team_b_name}")
+        b_pace = st.number_input("Team B Pace", value=float(def_b_pace), step=0.1, format="%.2f", key=f"{league}_b_pace_{team_b_name}")
         b_star_out = st.number_input("Team B Star/Starter Out Adj (PPG)", value=0.0, step=0.5, format="%.1f")
 
     st.subheader("Market Lines & Context")
@@ -439,56 +442,49 @@ if league in ("NBA", "CBB"):
 
 # ---------------- FOOTBALL: NFL & CFB ----------------
 else:
-    with st.sidebar:
-        st.header(f"{league} Live Team List")
-        if st.button(f"Load {league} Teams (ESPN)", use_container_width=True):
-            teams, err = fetch_espn_teams(league)
-            if teams:
-                st.session_state[f"{league}_teams"] = teams
-            else:
-                st.warning(f"{league} fetch error: {err}")
-
-    espn_teams = st.session_state.get(f"{league}_teams", {})
+    espn_teams, err = fetch_espn_teams(league)
+    if err:
+        st.warning(f"Could not load {league} team list ({err}). You can enter teams manually below.")
 
     col1, col2 = st.columns(2)
     with col1:
         st.subheader("Team A")
         if espn_teams:
-            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0)
+            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0, key=f"{league}_a")
             stats_a, _ = fetch_espn_team_stats(league, espn_teams[team_a_name])
-            def_a_ppg = stats_a.get("totalPointsPerGame", 25.5)
-            def_a_ypp = stats_a.get("yardsPerPlay", 5.6)
+            def_a_ppg = pick_stat(stats_a, ["totalPointsPerGame", "avgPoints"], 25.5 if league == "NFL" else 31.5)
+            def_a_ypp = pick_stat(stats_a, ["yardsPerPlay"], 5.6 if league == "NFL" else 6.1)
         else:
             team_a_name = st.text_input("Team A Name", value="Team A")
             def_a_ppg = 25.5 if league == "NFL" else 31.5
             def_a_ypp = 5.6 if league == "NFL" else 6.1
 
-        a_ppg = st.number_input("Team A PPG", value=float(def_a_ppg), step=0.1)
-        a_opp = st.number_input("Team A Opp PPG", value=20.5, step=0.1)
-        a_off_plays = st.number_input("Team A Off Plays/G", value=64.0 if league == "NFL" else 70.0, step=0.5)
-        a_def_plays = st.number_input("Team A Def Plays/G", value=62.5 if league == "NFL" else 68.0, step=0.5)
-        a_off_ypp = st.number_input("Team A Off YPP", value=float(def_a_ypp), step=0.05)
-        a_def_ypp = st.number_input("Team A Def YPP Allowed", value=5.2, step=0.05)
+        a_ppg = st.number_input("Team A PPG", value=float(def_a_ppg), step=0.1, key=f"{league}_a_ppg_{team_a_name}")
+        a_opp = st.number_input("Team A Opp PPG", value=20.5, step=0.1, key=f"{league}_a_opp_{team_a_name}")
+        a_off_plays = st.number_input("Team A Off Plays/G", value=64.0 if league == "NFL" else 70.0, step=0.5, key=f"{league}_a_op_{team_a_name}")
+        a_def_plays = st.number_input("Team A Def Plays/G", value=62.5 if league == "NFL" else 68.0, step=0.5, key=f"{league}_a_dp_{team_a_name}")
+        a_off_ypp = st.number_input("Team A Off YPP", value=float(def_a_ypp), step=0.05, key=f"{league}_a_oy_{team_a_name}")
+        a_def_ypp = st.number_input("Team A Def YPP Allowed", value=5.2, step=0.05, key=f"{league}_a_dy_{team_a_name}")
         a_qb_adj = st.number_input("Team A QB/Key Out Adj (PPG)", value=0.0, step=0.5)
 
     with col2:
         st.subheader("Team B")
         if espn_teams:
-            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1)
+            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1, key=f"{league}_b")
             stats_b, _ = fetch_espn_team_stats(league, espn_teams[team_b_name])
-            def_b_ppg = stats_b.get("totalPointsPerGame", 22.5)
-            def_b_ypp = stats_b.get("yardsPerPlay", 5.3)
+            def_b_ppg = pick_stat(stats_b, ["totalPointsPerGame", "avgPoints"], 22.5 if league == "NFL" else 27.0)
+            def_b_ypp = pick_stat(stats_b, ["yardsPerPlay"], 5.3 if league == "NFL" else 5.5)
         else:
             team_b_name = st.text_input("Team B Name", value="Team B")
             def_b_ppg = 22.5 if league == "NFL" else 27.0
             def_b_ypp = 5.3 if league == "NFL" else 5.5
 
-        b_ppg = st.number_input("Team B PPG", value=float(def_b_ppg), step=0.1)
-        b_opp = st.number_input("Team B Opp PPG", value=22.0, step=0.1)
-        b_off_plays = st.number_input("Team B Off Plays/G", value=63.0 if league == "NFL" else 69.0, step=0.5)
-        b_def_plays = st.number_input("Team B Def Plays/G", value=64.0 if league == "NFL" else 69.5, step=0.5)
-        b_off_ypp = st.number_input("Team B Off YPP", value=float(def_b_ypp), step=0.05)
-        b_def_ypp = st.number_input("Team B Def YPP Allowed", value=5.4, step=0.05)
+        b_ppg = st.number_input("Team B PPG", value=float(def_b_ppg), step=0.1, key=f"{league}_b_ppg_{team_b_name}")
+        b_opp = st.number_input("Team B Opp PPG", value=22.0, step=0.1, key=f"{league}_b_opp_{team_b_name}")
+        b_off_plays = st.number_input("Team B Off Plays/G", value=63.0 if league == "NFL" else 69.0, step=0.5, key=f"{league}_b_op_{team_b_name}")
+        b_def_plays = st.number_input("Team B Def Plays/G", value=64.0 if league == "NFL" else 69.5, step=0.5, key=f"{league}_b_dp_{team_b_name}")
+        b_off_ypp = st.number_input("Team B Off YPP", value=float(def_b_ypp), step=0.05, key=f"{league}_b_oy_{team_b_name}")
+        b_def_ypp = st.number_input("Team B Def YPP Allowed", value=5.4, step=0.05, key=f"{league}_b_dy_{team_b_name}")
         b_qb_adj = st.number_input("Team B QB/Key Out Adj (PPG)", value=0.0, step=0.5)
 
     st.subheader("Market Lines & Context")
