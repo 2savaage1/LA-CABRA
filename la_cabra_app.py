@@ -4,7 +4,7 @@ import requests
 from html.parser import HTMLParser
 
 st.set_page_config(
-    page_title="LA CABRA 3-Method Model (NBA · CBB · NFL · CFB)",
+    page_title="LA CABRA 3-Method Model (NBA · CBB · NFL · CFB · NHL)",
     page_icon="🐐",
     layout="wide",
 )
@@ -152,6 +152,51 @@ def fetch_nba_team_stats(season: str = "2026-27"):
         return merged.sort_values("Team").reset_index(drop=True), None
     except Exception as exc:
         return None, str(exc)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_nhl_live_stats():
+    """Fetch live NHL GF/GP, GA/GP from api-web.nhle.com and shots/special teams from api.nhle.com."""
+    teams = {}
+    try:
+        r = requests.get("https://api-web.nhle.com/v1/standings/now", timeout=10)
+        r.raise_for_status()
+        for row in r.json().get("standings", []):
+            name = row.get("teamName", {}).get("default")
+            gp = row.get("gamesPlayed", 0)
+            gf = row.get("goalFor", 0)
+            ga = row.get("goalAgainst", 0)
+            if name and gp > 0:
+                teams[name] = {
+                    "GF": gf / gp,
+                    "GA": ga / gp,
+                    "SF": 29.5,
+                    "SA": 29.5,
+                    "PP": 21.0,
+                    "PK": 79.0,
+                }
+    except Exception as exc:
+        return {}, str(exc)
+
+    try:
+        s_url = "https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=seasonId=20262027"
+        sr = requests.get(s_url, timeout=10)
+        if sr.status_code == 200:
+            for item in sr.json().get("data", []):
+                tname = item.get("teamFullName")
+                if tname in teams:
+                    if item.get("shotsForPerGame"):
+                        teams[tname]["SF"] = float(item["shotsForPerGame"])
+                    if item.get("shotsAgainstPerGame"):
+                        teams[tname]["SA"] = float(item["shotsAgainstPerGame"])
+                    if item.get("powerPlayPct") is not None:
+                        teams[tname]["PP"] = float(item["powerPlayPct"]) * 100.0
+                    if item.get("penaltyKillPct") is not None:
+                        teams[tname]["PK"] = float(item["penaltyKillPct"]) * 100.0
+    except Exception:
+        pass
+
+    return dict(sorted(teams.items())), None
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -378,7 +423,142 @@ def run_football_model(
 
 
 # ---------------------------------------------------------------------------
-# Qualification, Unit Sizing & Odds Math
+# Core Math & 4 Rules: Hockey (NHL)
+# ---------------------------------------------------------------------------
+def nhl_required_margin(odds: int) -> float:
+    """3/3 Price-Tiered Qualification margin bar."""
+    if odds >= -114:
+        return 0.20
+    if odds >= -144:
+        return 0.30
+    if odds >= -169:
+        return 0.45
+    return 0.58
+
+
+def run_nhl_model(
+    a_gf: float, a_ga: float, a_sf: float, a_sa: float, a_pp: float, a_pk: float,
+    b_gf: float, b_ga: float, b_sf: float, b_sa: float, b_pp: float, b_pk: float,
+    a_goalie_adj: float, b_goalie_adj: float,
+):
+    LEAGUE_AVG_GA = 3.05
+
+    m_a_a = (a_gf + b_ga) / 2.0 + a_goalie_adj
+    m_a_b = (b_gf + a_ga) / 2.0 + b_goalie_adj
+
+    m_b_a = (a_gf * (b_ga / LEAGUE_AVG_GA)) + a_goalie_adj
+    m_b_b = (b_gf * (a_ga / LEAGUE_AVG_GA)) + b_goalie_adj
+
+    exp_sf_a = (a_sf + b_sa) / 2.0
+    exp_sf_b = (b_sf + a_sa) / 2.0
+    st_edge_a = ((a_pp - (100.0 - b_pk)) / 100.0) * 0.35
+    st_edge_b = ((b_pp - (100.0 - a_pk)) / 100.0) * 0.35
+
+    base_a = (m_a_a + m_b_a) / 2.0
+    base_b = (m_a_b + m_b_b) / 2.0
+    m_c_a = base_a * (exp_sf_a / max(a_sf, 1.0)) + st_edge_a
+    m_c_b = base_b * (exp_sf_b / max(b_sf, 1.0)) + st_edge_b
+
+    methods = [
+        ("Method A (Baseline Avg)", m_a_a, m_a_b),
+        ("Method B (Multiplicative 3.05)", m_b_a, m_b_b),
+        ("Method C (Shot-Vol & Special Teams)", m_c_a, m_c_b),
+    ]
+
+    cons_a = (m_a_a + m_b_a + m_c_a) / 3.0
+    cons_b = (m_a_b + m_b_b + m_c_b) / 3.0
+
+    derived = {
+        "exp_sf_a": exp_sf_a,
+        "exp_sf_b": exp_sf_b,
+        "st_edge_a": st_edge_a,
+        "st_edge_b": st_edge_b,
+    }
+    return methods, (cons_a, cons_b), derived
+
+
+def evaluate_nhl_betting(
+    methods, consensus,
+    team_a_name: str, team_b_name: str,
+    team_a_ml: int, team_b_ml: int,
+    posted_total: float, total_odds: int,
+):
+    TOTAL_BAR = 0.50
+    rows = []
+    margins_a = []
+    totals = []
+
+    for label, s_a, s_b in methods:
+        m_a = s_a - s_b
+        tot = s_a + s_b
+        margins_a.append(m_a)
+        totals.append(tot)
+        rows.append({
+            "Method": label,
+            f"{team_a_name}": round(s_a, 2),
+            f"{team_b_name}": round(s_b, 2),
+            f"Margin ({team_a_name})": round(m_a, 2),
+            "Total": round(tot, 2),
+            "Over Cush": round(tot - posted_total, 2),
+            "Under Cush": round(posted_total - tot, 2),
+        })
+
+    cons_a, cons_b = consensus
+    cons_m = cons_a - cons_b
+    cons_t = cons_a + cons_b
+    rows.append({
+        "Method": "3-Method Consensus",
+        f"{team_a_name}": round(cons_a, 2),
+        f"{team_b_name}": round(cons_b, 2),
+        f"Margin ({team_a_name})": round(cons_m, 2),
+        "Total": round(cons_t, 2),
+        "Over Cush": round(cons_t - posted_total, 2),
+        "Under Cush": round(posted_total - cons_t, 2),
+    })
+
+    req_a = nhl_required_margin(team_a_ml)
+    req_b = nhl_required_margin(team_b_ml)
+
+    a_pass = all(m >= req_a for m in margins_a) and cons_m >= req_a
+    b_pass = all((-m) >= req_b for m in margins_a) and (-cons_m) >= req_b
+
+    side_play = "FAIL / NO PLAY"
+    side_note = ""
+    if a_pass:
+        if cons_m > 0.85 and -255 <= team_a_ml <= -180:
+            side_play = f"PASS 3/3 — SWITCH TO {team_a_name} -0.5 (60-Min Reg ML) [+{cons_m:.2f} goals]"
+            side_note = "Vig-Cutter triggered (> +0.85 goals & -180 to -255 2-way ML)."
+        else:
+            side_play = f"PASS 3/3 — {team_a_name} ML ({team_a_ml:+d}) [+{cons_m:.2f} vs >= +{req_a:.2f} bar]"
+    elif b_pass:
+        if (-cons_m) > 0.85 and -255 <= team_b_ml <= -180:
+            side_play = f"PASS 3/3 — SWITCH TO {team_b_name} -0.5 (60-Min Reg ML) [+{-cons_m:.2f} goals]"
+            side_note = "Vig-Cutter triggered (> +0.85 goals & -180 to -255 2-way ML)."
+        else:
+            side_play = f"PASS 3/3 — {team_b_name} ML ({team_b_ml:+d}) [+{-cons_m:.2f} vs >= +{req_b:.2f} bar]"
+
+    over_pass = all((t - posted_total) >= TOTAL_BAR for t in totals) and (cons_t - posted_total) >= TOTAL_BAR
+    under_pass = all((posted_total - t) >= TOTAL_BAR for t in totals) and (posted_total - cons_t) >= TOTAL_BAR
+
+    total_play = "FAIL / NO PLAY"
+    if over_pass:
+        total_play = f"PASS 3/3 — OVER {posted_total:.1f} (+{cons_t - posted_total:.2f} goals)"
+    elif under_pass:
+        total_play = f"PASS 3/3 — UNDER {posted_total:.1f} (+{posted_total - cons_t:.2f} goals)"
+
+    puck_line_warn = cons_t < 6.00
+
+    return pd.DataFrame(rows), {
+        "side_play": side_play,
+        "side_note": side_note,
+        "total_play": total_play,
+        "puck_line_warn": puck_line_warn,
+        "cons_t": cons_t,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Qualification, Unit Sizing & Odds Math (Basketball & Football)
 # ---------------------------------------------------------------------------
 def calc_breakeven(odds: int) -> float:
     if odds < 0:
@@ -502,12 +682,112 @@ def evaluate_betting(
 # UI Layout
 # ---------------------------------------------------------------------------
 st.title("LA CABRA 3-Method Efficiency & Projection Model")
-st.caption("Lightweight projection engine for NBA, CBB, NFL, and CFB.")
+st.caption("Lightweight projection engine for NBA, CBB, NFL, CFB, and NHL.")
 
-league = st.radio("Select League", ["NBA", "CBB", "NFL", "CFB"], horizontal=True)
+league = st.radio("Select League", ["NBA", "CBB", "NFL", "CFB", "NHL"], horizontal=True)
+
+# ---------------- HOCKEY: NHL ----------------
+if league == "NHL":
+    nhl_teams, nhl_err = fetch_nhl_live_stats()
+    if nhl_teams:
+        st.success("Live NHL stats loaded from **NHL Official API** (`GF/GP`, `GA/GP`, `SF/GP`, `SA/GP`, `PP%`, `PK%`).")
+    elif nhl_err:
+        st.warning(f"Could not fetch live NHL stats ({nhl_err}). Enter stats manually below.")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Team A")
+        if nhl_teams:
+            team_a_name = st.selectbox("Select Team A", list(nhl_teams.keys()), index=0, key="nhl_a")
+            ta = nhl_teams[team_a_name]
+        else:
+            team_a_name = st.text_input("Team A Name", value="Team A")
+            ta = {"GF": 3.15, "GA": 2.85, "SF": 30.2, "SA": 28.5, "PP": 22.0, "PK": 80.0}
+
+        a_gf = st.number_input("Team A GF/GP", value=float(ta["GF"]), step=0.05, format="%.2f", key=f"nhl_a_gf_{team_a_name}")
+        a_ga = st.number_input("Team A GA/GP", value=float(ta["GA"]), step=0.05, format="%.2f", key=f"nhl_a_ga_{team_a_name}")
+        a_sf = st.number_input("Team A SF/GP", value=float(ta["SF"]), step=0.1, format="%.1f", key=f"nhl_a_sf_{team_a_name}")
+        a_sa = st.number_input("Team A SA/GP", value=float(ta["SA"]), step=0.1, format="%.1f", key=f"nhl_a_sa_{team_a_name}")
+        a_pp = st.number_input("Team A PP%", value=float(ta["PP"]), step=0.5, format="%.1f", key=f"nhl_a_pp_{team_a_name}")
+        a_pk = st.number_input("Team A PK%", value=float(ta["PK"]), step=0.5, format="%.1f", key=f"nhl_a_pk_{team_a_name}")
+        a_scratch = st.checkbox(f"{team_a_name} Starter Scratched (Bump GA/GP to 3.20)")
+
+    with col2:
+        st.subheader("Team B")
+        if nhl_teams:
+            team_b_name = st.selectbox("Select Team B", list(nhl_teams.keys()), index=1, key="nhl_b")
+            tb = nhl_teams[team_b_name]
+        else:
+            team_b_name = st.text_input("Team B Name", value="Team B")
+            tb = {"GF": 2.95, "GA": 3.05, "SF": 29.0, "SA": 30.1, "PP": 20.0, "PK": 78.5}
+
+        b_gf = st.number_input("Team B GF/GP", value=float(tb["GF"]), step=0.05, format="%.2f", key=f"nhl_b_gf_{team_b_name}")
+        b_ga = st.number_input("Team B GA/GP", value=float(tb["GA"]), step=0.05, format="%.2f", key=f"nhl_b_ga_{team_b_name}")
+        b_sf = st.number_input("Team B SF/GP", value=float(tb["SF"]), step=0.1, format="%.1f", key=f"nhl_b_sf_{team_b_name}")
+        b_sa = st.number_input("Team B SA/GP", value=float(tb["SA"]), step=0.1, format="%.1f", key=f"nhl_b_sa_{team_b_name}")
+        b_pp = st.number_input("Team B PP%", value=float(tb["PP"]), step=0.5, format="%.1f", key=f"nhl_b_pp_{team_b_name}")
+        b_pk = st.number_input("Team B PK%", value=float(tb["PK"]), step=0.5, format="%.1f", key=f"nhl_b_pk_{team_b_name}")
+        b_scratch = st.checkbox(f"{team_b_name} Starter Scratched (Bump GA/GP to 3.20)")
+
+    st.subheader("Market Lines & Starting Goalie Guardrail")
+    m1, m2, m3, m4 = st.columns(4)
+    team_a_ml = m1.number_input(f"{team_a_name} 2-Way ML", value=-135, step=5)
+    team_b_ml = m2.number_input(f"{team_b_name} 2-Way ML", value=115, step=5)
+    posted_total = m3.number_input("Posted Total (O/U)", value=6.0, step=0.5)
+    total_odds = m4.number_input("Total Odds", value=-110, step=1)
+
+    g1, g2 = st.columns(2)
+    goalie_spot = g1.selectbox(
+        "Starting Goalie Matchup (~30m pre-puck drop)",
+        [
+            "Starter vs. Starter / Tandem vs. Tandem (0.00)",
+            f"{team_a_name} Backup vs. {team_b_name} #1 Starter",
+            f"{team_b_name} Backup vs. {team_a_name} #1 Starter",
+        ],
+    )
+    goalie_penalty = g2.slider("Backup vs. #1 Starter Deduction (Goals)", min_value=0.35, max_value=0.50, value=0.40, step=0.05)
+
+    a_goalie_adj = -goalie_penalty if goalie_spot.startswith(f"{team_a_name} Backup") else 0.0
+    b_goalie_adj = -goalie_penalty if goalie_spot.startswith(f"{team_b_name} Backup") else 0.0
+
+    eff_a_ga = 3.20 if a_scratch else a_ga
+    eff_b_ga = 3.20 if b_scratch else b_ga
+
+    methods, consensus, derived = run_nhl_model(
+        a_gf, eff_a_ga, a_sf, a_sa, a_pp, a_pk,
+        b_gf, eff_b_ga, b_sf, b_sa, b_pp, b_pk,
+        a_goalie_adj, b_goalie_adj,
+    )
+
+    df_res, nhl_verdict = evaluate_nhl_betting(
+        methods, consensus,
+        team_a_name, team_b_name,
+        int(team_a_ml), int(team_b_ml),
+        posted_total, int(total_odds),
+    )
+
+    st.divider()
+    st.subheader("NHL Projections & 3/3 Qualification")
+    st.dataframe(df_res, use_container_width=True, hide_index=True)
+
+    v1, v2 = st.columns(2)
+    with v1:
+        st.markdown(f"**Side Verdict:** `{nhl_verdict['side_play']}`")
+        if nhl_verdict["side_note"]:
+            st.caption(nhl_verdict["side_note"])
+    with v2:
+        st.markdown(f"**Total Verdict:** `{nhl_verdict['total_play']}`")
+        if nhl_verdict["puck_line_warn"]:
+            st.warning(f"Projected total is {nhl_verdict['cons_t']:.2f} (< 6.00) — **never lay -1.5 puck lines** in sub-6.0 defensive games.")
+
+    with st.expander("Derived NHL Shot-Volume & Special Teams Metrics"):
+        st.write(
+            f"**Expected Shots:** {team_a_name} {derived['exp_sf_a']:.1f} / {team_b_name} {derived['exp_sf_b']:.1f} | "
+            f"**Special Teams Edge:** {team_a_name} {derived['st_edge_a']:+.3f} / {team_b_name} {derived['st_edge_b']:+.3f} goals"
+        )
 
 # ---------------- BASKETBALL: NBA & CBB ----------------
-if league in ("NBA", "CBB"):
+elif league in ("NBA", "CBB"):
     df_live = None
     espn_standings = {}
     espn_teams = {}
@@ -619,6 +899,29 @@ if league in ("NBA", "CBB"):
         injury_cloud,
     )
 
+    st.divider()
+    st.subheader(f"{league} Projections & 3/3 Qualification")
+    st.dataframe(df_res, use_container_width=True, hide_index=True)
+
+    v1, v2 = st.columns(2)
+    with v1:
+        st.markdown(f"**Spread Verdict:** `{verdict['spread_play']}`")
+        if "PASS" in verdict["spread_play"]:
+            st.write(f"Sizing: **{verdict['spread_tier']}** | {verdict['spread_risk_win']} | Break-even: **{verdict['spread_be']*100:.2f}%**")
+    with v2:
+        st.markdown(f"**Total Verdict:** `{verdict['total_play']}`")
+        if "PASS" in verdict["total_play"]:
+            st.write(f"Sizing: **{verdict['total_tier']}** | {verdict['total_risk_win']} | Break-even: **{verdict['total_be']*100:.2f}%**")
+
+    with st.expander("Derived Efficiency Metrics & Context Caveats"):
+        st.write(
+            f"**Shared Pace:** {derived['shared_pace']:.2f} | "
+            f"**{team_a_name} Off/Def PPP:** {derived['a_off_ppp']:.4f} / {derived['a_def_ppp']:.4f} | "
+            f"**{team_b_name} Off/Def PPP:** {derived['b_off_ppp']:.4f} / {derived['b_def_ppp']:.4f}"
+        )
+        if b2b_note:
+            st.write(f"Schedule / Spot Note: {b2b_note}")
+
 # ---------------- FOOTBALL: NFL & CFB ----------------
 else:
     espn_standings, _ = fetch_espn_standings_ppg(league) if league == "NFL" else ({}, None)
@@ -697,34 +1000,24 @@ else:
         injury_cloud,
     )
 
-# ---------------------------------------------------------------------------
-# Shared Output Section (All 4 Leagues)
-# ---------------------------------------------------------------------------
-st.divider()
-st.subheader(f"{league} Projections & 3/3 Qualification")
-st.dataframe(df_res, use_container_width=True, hide_index=True)
+    st.divider()
+    st.subheader(f"{league} Projections & 3/3 Qualification")
+    st.dataframe(df_res, use_container_width=True, hide_index=True)
 
-v1, v2 = st.columns(2)
-with v1:
-    st.markdown(f"**Spread Verdict:** `{verdict['spread_play']}`")
-    if "PASS" in verdict["spread_play"]:
-        st.write(f"Sizing: **{verdict['spread_tier']}** | {verdict['spread_risk_win']} | Break-even: **{verdict['spread_be']*100:.2f}%**")
-with v2:
-    st.markdown(f"**Total Verdict:** `{verdict['total_play']}`")
-    if "PASS" in verdict["total_play"]:
-        st.write(f"Sizing: **{verdict['total_tier']}** | {verdict['total_risk_win']} | Break-even: **{verdict['total_be']*100:.2f}%**")
+    v1, v2 = st.columns(2)
+    with v1:
+        st.markdown(f"**Spread Verdict:** `{verdict['spread_play']}`")
+        if "PASS" in verdict["spread_play"]:
+            st.write(f"Sizing: **{verdict['spread_tier']}** | {verdict['spread_risk_win']} | Break-even: **{verdict['spread_be']*100:.2f}%**")
+    with v2:
+        st.markdown(f"**Total Verdict:** `{verdict['total_play']}`")
+        if "PASS" in verdict["total_play"]:
+            st.write(f"Sizing: **{verdict['total_tier']}** | {verdict['total_risk_win']} | Break-even: **{verdict['total_be']*100:.2f}%**")
 
-with st.expander("Derived Efficiency Metrics & Context Caveats"):
-    if league in ("NBA", "CBB"):
-        st.write(
-            f"**Shared Pace:** {derived['shared_pace']:.2f} | "
-            f"**{team_a_name} Off/Def PPP:** {derived['a_off_ppp']:.4f} / {derived['a_def_ppp']:.4f} | "
-            f"**{team_b_name} Off/Def PPP:** {derived['b_off_ppp']:.4f} / {derived['b_def_ppp']:.4f}"
-        )
-    else:
+    with st.expander("Derived Efficiency Metrics & Context Caveats"):
         st.write(
             f"**Expected Snaps:** {team_a_name} {derived['exp_snaps_a']:.1f} / {team_b_name} {derived['exp_snaps_b']:.1f} | "
             f"**Expected YPP:** {team_a_name} {derived['exp_ypp_a']:.2f} / {team_b_name} {derived['exp_ypp_b']:.2f}"
         )
-    if b2b_note:
-        st.write(f"Schedule / Spot Note: {b2b_note}")
+        if b2b_note:
+            st.write(f"Schedule / Spot Note: {b2b_note}")
