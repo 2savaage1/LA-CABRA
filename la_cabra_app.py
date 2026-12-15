@@ -9,12 +9,14 @@ st.set_page_config(
 )
 
 ESPN_TEAM_URLS = {
+    "NBA": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams?limit=50",
     "CBB": "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams?groups=50&limit=500",
     "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams?limit=100",
     "CFB": "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams?groups=80&limit=500",
 }
 
 ESPN_STATS_BASE = {
+    "NBA": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams",
     "CBB": "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams",
     "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams",
     "CFB": "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams",
@@ -26,7 +28,7 @@ ESPN_STATS_BASE = {
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_nba_team_stats(season: str = "2026-27"):
-    """Fetch NBA team PPG, Opp PPG, and Pace via nba_api."""
+    """Try nba_api quickly (4s timeout); if blocked by cloud IP, fall back to ESPN."""
     try:
         from nba_api.stats.endpoints import leaguedashteamstats
 
@@ -34,21 +36,21 @@ def fetch_nba_team_stats(season: str = "2026-27"):
             season=season,
             per_mode_detailed="PerGame",
             measure_type_detailed_defense="Base",
-            timeout=15,
+            timeout=4,
         ).get_data_frames()[0]
 
         opp = leaguedashteamstats.LeagueDashTeamStats(
             season=season,
             per_mode_detailed="PerGame",
             measure_type_detailed_defense="Opponent",
-            timeout=15,
+            timeout=4,
         ).get_data_frames()[0]
 
         adv = leaguedashteamstats.LeagueDashTeamStats(
             season=season,
             per_mode_detailed="PerGame",
             measure_type_detailed_defense="Advanced",
-            timeout=15,
+            timeout=4,
         ).get_data_frames()[0]
 
         merged = (
@@ -71,7 +73,7 @@ def fetch_nba_team_stats(season: str = "2026-27"):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_espn_teams(league: str):
-    """Fetch team names and IDs from ESPN public API for CBB, NFL, or CFB."""
+    """Fetch team names and IDs from ESPN public API for NBA, CBB, NFL, or CFB."""
     url = ESPN_TEAM_URLS[league]
     try:
         resp = requests.get(url, timeout=12)
@@ -364,9 +366,12 @@ if league in ("NBA", "CBB"):
             season_str = st.text_input("NBA Season", value="2026-27")
             if st.button("Refresh NBA Stats", use_container_width=True):
                 fetch_nba_team_stats.clear()
-        df_live, err = fetch_nba_team_stats(season_str)
-        if err:
-            st.warning(f"Could not fetch live NBA stats ({err}). You can enter stats manually below.")
+                fetch_espn_teams.clear()
+        df_live, nba_err = fetch_nba_team_stats(season_str)
+        if df_live is None:
+            espn_teams, espn_err = fetch_espn_teams("NBA")
+            if not espn_teams:
+                st.warning(f"Could not load NBA stats ({nba_err}). Enter stats manually below.")
     else:
         espn_teams, err = fetch_espn_teams("CBB")
         if err:
@@ -379,12 +384,12 @@ if league in ("NBA", "CBB"):
             team_a_name = st.selectbox("Select Team A", df_live["Team"].tolist(), index=0, key="nba_a")
             row_a = df_live[df_live["Team"] == team_a_name].iloc[0]
             def_a_ppg, def_a_opp, def_a_pace = float(row_a["PPG"]), float(row_a["Opp_PPG"]), float(row_a["Pace"])
-        elif league == "CBB" and espn_teams:
-            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0, key="cbb_a")
-            stats_a, _ = fetch_espn_team_stats("CBB", espn_teams[team_a_name])
-            def_a_ppg = pick_stat(stats_a, ["avgPoints", "pointsPerGame"], 76.0)
-            def_a_opp = pick_stat(stats_a, ["avgPointsAllowed", "oppPointsPerGame"], 70.5)
-            def_a_pace = 68.5
+        elif espn_teams:
+            team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0, key=f"{league}_a")
+            stats_a, _ = fetch_espn_team_stats(league, espn_teams[team_a_name])
+            def_a_ppg = pick_stat(stats_a, ["avgPoints", "pointsPerGame"], 115.0 if league == "NBA" else 76.0)
+            def_a_opp = pick_stat(stats_a, ["avgPointsAllowed", "oppPointsPerGame"], 112.0 if league == "NBA" else 70.5)
+            def_a_pace = 99.5 if league == "NBA" else 68.5
         else:
             team_a_name = st.text_input("Team A Name", value="Team A")
             def_a_ppg, def_a_opp, def_a_pace = (115.0, 112.0, 99.5) if league == "NBA" else (76.0, 70.5, 68.5)
@@ -400,12 +405,12 @@ if league in ("NBA", "CBB"):
             team_b_name = st.selectbox("Select Team B", df_live["Team"].tolist(), index=1, key="nba_b")
             row_b = df_live[df_live["Team"] == team_b_name].iloc[0]
             def_b_ppg, def_b_opp, def_b_pace = float(row_b["PPG"]), float(row_b["Opp_PPG"]), float(row_b["Pace"])
-        elif league == "CBB" and espn_teams:
-            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1, key="cbb_b")
-            stats_b, _ = fetch_espn_team_stats("CBB", espn_teams[team_b_name])
-            def_b_ppg = pick_stat(stats_b, ["avgPoints", "pointsPerGame"], 73.5)
-            def_b_opp = pick_stat(stats_b, ["avgPointsAllowed", "oppPointsPerGame"], 72.0)
-            def_b_pace = 67.8
+        elif espn_teams:
+            team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1, key=f"{league}_b")
+            stats_b, _ = fetch_espn_team_stats(league, espn_teams[team_b_name])
+            def_b_ppg = pick_stat(stats_b, ["avgPoints", "pointsPerGame"], 112.5 if league == "NBA" else 73.5)
+            def_b_opp = pick_stat(stats_b, ["avgPointsAllowed", "oppPointsPerGame"], 114.0 if league == "NBA" else 72.0)
+            def_b_pace = 98.2 if league == "NBA" else 67.8
         else:
             team_b_name = st.text_input("Team B Name", value="Team B")
             def_b_ppg, def_b_opp, def_b_pace = (112.5, 114.0, 98.2) if league == "NBA" else (73.5, 72.0, 67.8)
