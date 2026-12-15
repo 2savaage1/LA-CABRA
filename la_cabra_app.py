@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import requests
+from html.parser import HTMLParser
 
 st.set_page_config(
     page_title="LA CABRA 3-Method Model (NBA · CBB · NFL · CFB)",
@@ -26,6 +27,83 @@ ESPN_STATS_BASE = {
     "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams",
     "CFB": "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams",
 }
+
+TEAMRANKINGS_URLS = {
+    "NBA_PACE": "https://www.teamrankings.com/nba/stat/possessions-per-game",
+    "CBB_PACE": "https://www.teamrankings.com/ncaa-basketball/stat/possessions-per-game",
+    "CBB_PPG": "https://www.teamrankings.com/ncaa-basketball/stat/points-per-game",
+    "CBB_OPP": "https://www.teamrankings.com/ncaa-basketball/stat/opponent-points-per-game",
+}
+
+NBA_TR_ALIASES = {
+    "Atlanta Hawks": "Atlanta",
+    "Boston Celtics": "Boston",
+    "Brooklyn Nets": "Brooklyn",
+    "Charlotte Hornets": "Charlotte",
+    "Chicago Bulls": "Chicago",
+    "Cleveland Cavaliers": "Cleveland",
+    "Dallas Mavericks": "Dallas",
+    "Denver Nuggets": "Denver",
+    "Detroit Pistons": "Detroit",
+    "Golden State Warriors": "Golden State",
+    "Houston Rockets": "Houston",
+    "Indiana Pacers": "Indiana",
+    "LA Clippers": "LA Clippers",
+    "Los Angeles Clippers": "LA Clippers",
+    "Los Angeles Lakers": "LA Lakers",
+    "Memphis Grizzlies": "Memphis",
+    "Miami Heat": "Miami",
+    "Milwaukee Bucks": "Milwaukee",
+    "Minnesota Timberwolves": "Minnesota",
+    "New Orleans Pelicans": "New Orleans",
+    "New York Knicks": "New York",
+    "Oklahoma City Thunder": "Okla City",
+    "Orlando Magic": "Orlando",
+    "Philadelphia 76ers": "Philadelphia",
+    "Phoenix Suns": "Phoenix",
+    "Portland Trail Blazers": "Portland",
+    "Sacramento Kings": "Sacramento",
+    "San Antonio Spurs": "San Antonio",
+    "Toronto Raptors": "Toronto",
+    "Utah Jazz": "Utah",
+    "Washington Wizards": "Washington",
+}
+
+
+class _TableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_table = False
+        self.in_row = False
+        self.in_cell = False
+        self.rows = []
+        self._cur_row = []
+        self._cur_cell = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table" and not self.in_table:
+            self.in_table = True
+        elif self.in_table and tag == "tr":
+            self.in_row = True
+            self._cur_row = []
+        elif self.in_row and tag in ("td", "th"):
+            self.in_cell = True
+            self._cur_cell = []
+
+    def handle_endtag(self, tag):
+        if self.in_cell and tag in ("td", "th"):
+            self.in_cell = False
+            self._cur_row.append("".join(self._cur_cell).strip())
+        elif self.in_row and tag == "tr":
+            self.in_row = False
+            if self._cur_row:
+                self.rows.append(self._cur_row)
+        elif self.in_table and tag == "table":
+            self.in_table = False
+
+    def handle_data(self, data):
+        if self.in_cell:
+            self._cur_cell.append(data)
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +152,51 @@ def fetch_nba_team_stats(season: str = "2026-27"):
         return merged.sort_values("Team").reset_index(drop=True), None
     except Exception as exc:
         return None, str(exc)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_teamrankings_stat(url: str):
+    """Fetch first HTML table from TeamRankings and return {team_name: current_season_float}."""
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; LaCabraModel/1.0)"}
+        resp = requests.get(url, headers=headers, timeout=12)
+        resp.raise_for_status()
+        parser = _TableParser()
+        parser.feed(resp.text)
+        out = {}
+        for row in parser.rows[1:]:
+            if len(row) >= 3:
+                team = row[1].strip()
+                val_str = row[2].strip().replace("%", "")
+                try:
+                    out[team] = float(val_str)
+                except ValueError:
+                    continue
+        return out, None
+    except Exception as exc:
+        return {}, str(exc)
+
+
+def match_teamrankings_value(espn_name: str, tr_dict: dict, default: float, is_nba: bool = False) -> float:
+    if not tr_dict:
+        return default
+    if is_nba and espn_name in NBA_TR_ALIASES:
+        alias = NBA_TR_ALIASES[espn_name]
+        if alias in tr_dict:
+            return tr_dict[alias]
+    if espn_name in tr_dict:
+        return tr_dict[espn_name]
+    low = espn_name.lower()
+    best_key = None
+    best_len = 0
+    for k in tr_dict:
+        kl = k.lower()
+        if low.startswith(kl) and len(kl) > best_len:
+            best_key = k
+            best_len = len(kl)
+    if best_key:
+        return tr_dict[best_key]
+    return default
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -169,15 +292,12 @@ def run_basketball_model(
     b_def_ppp = b_opp / b_pace
     shared_pace = (a_pace + b_pace) / 2.0
 
-    # Method A: Baseline Diagonal Average
     m_a_score_a = (a_ppg + b_opp) / 2.0
     m_a_score_b = (b_ppg + a_opp) / 2.0
 
-    # Method B: Shared Game Pace x Blended Efficiency
     m_b_score_a = shared_pace * ((a_off_ppp + b_def_ppp) / 2.0)
     m_b_score_b = shared_pace * ((b_off_ppp + a_def_ppp) / 2.0)
 
-    # Method C: Team-Specific Pace x Blended Efficiency
     m_c_score_a = ((a_pace * a_off_ppp) + (a_pace * b_def_ppp)) / 2.0
     m_c_score_b = ((b_pace * b_off_ppp) + (b_pace * a_def_ppp)) / 2.0
 
@@ -222,17 +342,14 @@ def run_football_model(
     a_def_ppp = a_opp / a_def_plays
     b_def_ppp = b_opp / b_def_plays
 
-    # Method A: Baseline Diagonal Average
     m_a_score_a = (a_ppg + b_opp) / 2.0
     m_a_score_b = (b_ppg + a_opp) / 2.0
 
-    # Method B: Volume x Yards Efficiency
     blended_ppy_a = (a_off_ppy + b_def_ppy) / 2.0
     blended_ppy_b = (b_off_ppy + a_def_ppy) / 2.0
     m_b_score_a = exp_snaps_a * exp_ypp_a * blended_ppy_a
     m_b_score_b = exp_snaps_b * exp_ypp_b * blended_ppy_b
 
-    # Method C: Snap-Efficiency Formula
     blended_ppp_a = (a_off_ppp + b_def_ppp) / 2.0
     blended_ppp_b = (b_off_ppp + a_def_ppp) / 2.0
     m_c_score_a = exp_snaps_a * blended_ppp_a
@@ -343,7 +460,6 @@ def evaluate_betting(
         "Under Cush": round(cons_cush_under, 2),
     })
 
-    # Spread Qualification
     spread_play = "FAIL / NO PLAY"
     spread_tier = "0.00u"
     if a_spread_passes == 3 and cons_cush_a >= SPREAD_BAR:
@@ -357,7 +473,6 @@ def evaluate_betting(
             "1.00u (Standard)" + (" [Injury Cloud]" if injury_cloud else "")
         )
 
-    # Total Qualification
     total_play = "FAIL / NO PLAY"
     total_tier = "0.00u"
     if over_passes == 3 and cons_cush_over >= TOTAL_BAR:
@@ -396,6 +511,9 @@ if league in ("NBA", "CBB"):
     df_live = None
     espn_standings = {}
     espn_teams = {}
+    tr_pace = {}
+    tr_cbb_ppg = {}
+    tr_cbb_opp = {}
 
     if league == "NBA":
         with st.sidebar:
@@ -404,19 +522,26 @@ if league in ("NBA", "CBB"):
             if st.button("Refresh NBA Stats", use_container_width=True):
                 fetch_nba_team_stats.clear()
                 fetch_espn_standings_ppg.clear()
+                fetch_teamrankings_stat.clear()
         df_live, _ = fetch_nba_team_stats(season_str)
         if df_live is None:
             espn_standings, st_err = fetch_espn_standings_ppg("NBA")
-            if espn_standings:
-                st.info("NBA.com blocked cloud request — using **ESPN Standings** for live PPG & Opp PPG. Verify/edit **Pace** below.")
+            tr_pace, _ = fetch_teamrankings_stat(TEAMRANKINGS_URLS["NBA_PACE"])
+            if espn_standings and tr_pace:
+                st.success("Live NBA stats loaded: **PPG & Opp PPG** (ESPN Standings) + **Pace** (TeamRankings).")
+            elif espn_standings:
+                st.info("Live **PPG & Opp PPG** loaded (ESPN Standings). TeamRankings Pace unavailable — verify Pace below.")
             else:
                 st.warning(f"Could not load NBA stats ({st_err}). Enter stats manually below.")
     else:
         espn_teams, err = fetch_espn_teams("CBB")
-        if err:
+        tr_pace, _ = fetch_teamrankings_stat(TEAMRANKINGS_URLS["CBB_PACE"])
+        tr_cbb_ppg, _ = fetch_teamrankings_stat(TEAMRANKINGS_URLS["CBB_PPG"])
+        tr_cbb_opp, _ = fetch_teamrankings_stat(TEAMRANKINGS_URLS["CBB_OPP"])
+        if tr_pace and tr_cbb_ppg and tr_cbb_opp:
+            st.success("Live CBB stats loaded from **TeamRankings** (D-I PPG, Opp PPG, and Pace).")
+        elif err:
             st.warning(f"Could not load CBB team list ({err}). You can enter teams manually below.")
-        else:
-            st.info("CBB pulls **PPG** from ESPN; verify **Opp PPG** (D-I only) and **Pace** below.")
 
     col1, col2 = st.columns(2)
     with col1:
@@ -429,13 +554,12 @@ if league in ("NBA", "CBB"):
             team_a_name = st.selectbox("Select Team A", list(espn_standings.keys()), index=0, key="nba_espn_a")
             def_a_ppg = espn_standings[team_a_name]["PPG"]
             def_a_opp = espn_standings[team_a_name]["Opp_PPG"]
-            def_a_pace = 99.5
+            def_a_pace = match_teamrankings_value(team_a_name, tr_pace, 99.5, is_nba=True)
         elif league == "CBB" and espn_teams:
             team_a_name = st.selectbox("Select Team A", list(espn_teams.keys()), index=0, key="cbb_a")
-            stats_a, _ = fetch_espn_team_stats("CBB", espn_teams[team_a_name])
-            def_a_ppg, _ = pick_stat(stats_a, ["avgPoints", "pointsPerGame"], 76.0)
-            def_a_opp, _ = pick_stat(stats_a, ["avgPointsAllowed", "oppPointsPerGame"], 70.5)
-            def_a_pace = 68.5
+            def_a_ppg = match_teamrankings_value(team_a_name, tr_cbb_ppg, 76.0)
+            def_a_opp = match_teamrankings_value(team_a_name, tr_cbb_opp, 70.5)
+            def_a_pace = match_teamrankings_value(team_a_name, tr_pace, 68.5)
         else:
             team_a_name = st.text_input("Team A Name", value="Team A")
             def_a_ppg, def_a_opp, def_a_pace = (115.0, 112.0, 99.5) if league == "NBA" else (76.0, 70.5, 68.5)
@@ -455,13 +579,12 @@ if league in ("NBA", "CBB"):
             team_b_name = st.selectbox("Select Team B", list(espn_standings.keys()), index=1, key="nba_espn_b")
             def_b_ppg = espn_standings[team_b_name]["PPG"]
             def_b_opp = espn_standings[team_b_name]["Opp_PPG"]
-            def_b_pace = 98.5
+            def_b_pace = match_teamrankings_value(team_b_name, tr_pace, 98.5, is_nba=True)
         elif league == "CBB" and espn_teams:
             team_b_name = st.selectbox("Select Team B", list(espn_teams.keys()), index=1, key="cbb_b")
-            stats_b, _ = fetch_espn_team_stats("CBB", espn_teams[team_b_name])
-            def_b_ppg, _ = pick_stat(stats_b, ["avgPoints", "pointsPerGame"], 73.5)
-            def_b_opp, _ = pick_stat(stats_b, ["avgPointsAllowed", "oppPointsPerGame"], 72.0)
-            def_b_pace = 67.8
+            def_b_ppg = match_teamrankings_value(team_b_name, tr_cbb_ppg, 73.5)
+            def_b_opp = match_teamrankings_value(team_b_name, tr_cbb_opp, 72.0)
+            def_b_pace = match_teamrankings_value(team_b_name, tr_pace, 67.8)
         else:
             team_b_name = st.text_input("Team B Name", value="Team B")
             def_b_ppg, def_b_opp, def_b_pace = (112.5, 114.0, 98.2) if league == "NBA" else (73.5, 72.0, 67.8)
